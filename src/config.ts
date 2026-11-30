@@ -166,6 +166,15 @@ export function isTailscaleAddr(addr: string | undefined): boolean {
   return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
+/** True for a loopback address (127.0.0.0/8 or ::1), also in IPv4-mapped IPv6 form. */
+export function isLoopbackAddr(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const v4 = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
+  if (v4 === "::1") return true;
+  const parts = v4.split(".").map(Number);
+  return parts.length === 4 && parts[0] === 127;
+}
+
 /** Off with PI_WEBSESSION_TS_AUTH=off: then only the token gets you in. */
 export function tailnetAuthEnabled(): boolean {
   return !/^(0|off|false|no)$/i.test(process.env.PI_WEBSESSION_TS_AUTH ?? "");

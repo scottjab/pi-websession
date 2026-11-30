@@ -4,7 +4,7 @@ import { open, realpath } from "node:fs/promises";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { APP_ID, BUILD, PROCESS_STARTED, bindHosts, debug, isTailscaleAddr, port, tailnetAuthEnabled, tailnetUsers, tailscaleOwner, tailscaleWhois, token } from "./config.ts";
+import { APP_ID, BUILD, PROCESS_STARTED, bindHosts, debug, isLoopbackAddr, isTailscaleAddr, port, tailnetAuthEnabled, tailnetUsers, tailscaleOwner, tailscaleWhois, token } from "./config.ts";
 import type { ControlCommand, HubState, SessionEvent, SessionMeta, ToolState, WireMessage } from "./protocol.ts";
 
 export const VERSION = "0.1.0";
@@ -401,22 +401,45 @@ export class Hub {
   }
 
   /**
-   * Token-free entry for a trusted tailnet user. Only for connections that came in on the
-   * Tailscale address from a Tailscale peer; tailscaled says who the peer is. Trusted: the
-   * logins in PI_WEBSESSION_TS_USERS, else this node's owner. Tagged devices never are.
+   * Token-free entry for a trusted tailnet user. Two ways the identity arrives: a
+   * direct connection on the Tailscale address from a Tailscale peer, where tailscaled
+   * says who the peer is (`tailscale whois`); or through `tailscale serve`/Services,
+   * where tailscaled terminates TLS and proxies to us over loopback with the
+   * Tailscale-User-Login header set (it strips spoofed identity headers on its own
+   * listeners, and the only other loopback clients are this machine's own processes).
+   * Trusted: the logins in PI_WEBSESSION_TS_USERS, else this node's owner. Tagged
+   * devices never are. LAN and loopback connections without the header still need the
+   * token.
    */
   private async tailnetAuthed(req: IncomingMessage): Promise<boolean> {
     if (!tailnetAuthEnabled()) return false;
     const remote = req.socket.remoteAddress;
+    if (isLoopbackAddr(remote) && isLoopbackAddr(req.socket.localAddress)) return this.servedAuthed(req);
     if (!isTailscaleAddr(remote) || !isTailscaleAddr(req.socket.localAddress)) return false;
     const hit = this.whoisCache.get(remote!);
     if (hit && Date.now() - hit.at < WHOIS_TTL_MS) return hit.ok;
     const [peer, owner] = await Promise.all([tailscaleWhois(remote!), tailscaleOwner()]);
-    const allowed = tailnetUsers() ?? (owner ? [owner] : []);
-    const ok = !!peer?.login && allowed.includes(peer.login);
+    const ok = this.loginAllowed(peer?.login, owner);
     debug("tailnet auth", remote, peer?.node, peer?.login ?? "(tagged/unknown)", ok ? "allowed" : "denied");
     if (this.whoisCache.size > 256) this.whoisCache.clear();
     this.whoisCache.set(remote!, { ok, at: Date.now() });
+    return ok;
+  }
+
+  /** Trusted-login check shared by the whois and serve paths. */
+  private loginAllowed(login: string | undefined, owner?: string): boolean {
+    if (!login) return false;
+    const allowed = tailnetUsers() ?? (owner ? [owner] : []);
+    return allowed.includes(login.toLowerCase());
+  }
+
+  /** Served path: the login comes from tailscaled's identity header, no whois to cache. */
+  private async servedAuthed(req: IncomingMessage): Promise<boolean> {
+    const raw = req.headers["tailscale-user-login"];
+    const login = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+    if (!login) return false;
+    const ok = this.loginAllowed(login, await tailscaleOwner());
+    debug("serve auth", login, ok ? "allowed" : "denied");
     return ok;
   }
 
