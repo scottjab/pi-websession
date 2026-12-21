@@ -5,7 +5,8 @@ Watch a running pi or Claude Code session, and its subagents, live from your pho
 - Opt in per session with `/web`. Nothing is shared until you do.
 - Shows the main thread and every subagent (foreground and background) as a tree, live: streaming text, thinking, tool calls with args, streaming tool output, results, and compaction (manual or automatic) as it runs.
 - Readable on a phone: edits show as diffs, writes and reads as highlighted files with line numbers, bash output keeps its colors, exit codes and durations sit in the card header, and long output is folded. Code blocks get syntax highlighting and copy buttons. Images show up (screenshots, pasted images). A finished subagent's answer shows inside the parent's card. The **MD/TXT** button switches between rendered markdown and raw text.
-- Tap a file path (in a tool card, or `like/this.ts:42` in a message) to open it in a viewer, scrolled to that line. Only files inside that session's working directory, never `.env`, keys, `.git` or `.ssh`.
+- Tap a file path (in a tool card, or `like/this.ts:42` in a message) to open it in a viewer, scrolled to that line. It opens files inside that session's working directory, plus files anywhere else that the agent (or one of its subagents) edited or wrote. Never `.env`, keys, `.git` or `.ssh`.
+- Tool calls with a timeout or timer show a live countdown in the card header, and the clock time it ends in the card body. That covers timeout arguments, Claude Code's default Bash limit, `sleep` and `timeout` inside shell commands, codemode's `timeout_ms`, monitors and scheduled wakeups. A command that hit its limit says so.
 - Control is a separate opt-in (`/web control`, with a confirm prompt): send prompts, steer or queue follow-ups while it's working, compact or start a new context, and abort.
 
 ## Install
@@ -90,6 +91,8 @@ Sharing survives `claude --resume` and `/clear`. Each shared session gets a smal
 
 ## Limits
 
+- Countdowns only run for timers with a known start. A `sleep` partway through a command, or in a loop, is listed without one. While a permission prompt is open the card shows the plain limit. An extension's own built-in timeouts don't show unless they're in the call's arguments.
+- Files the agent changed through bash don't count as edited for the viewer.
 - The file viewer reads files as they are now, not as they were at that point in the session. Up to 1 MB, text only.
 - Images over ~3 MB are dropped. The hub keeps up to 96 MB of images in memory and drops the oldest past that.
 - It's plain HTTP. On the tailnet that's encrypted by WireGuard, but on the LAN the token and transcript go over the wire in clear. Use `PI_WEBSESSION_HOST=tailscale` if you don't trust the network.

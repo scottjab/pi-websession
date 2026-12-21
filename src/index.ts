@@ -360,7 +360,16 @@ class Publisher {
     if (!t) return;
     t.partial = partialToolText(e.partialResult);
     const calls = codeCalls(e.partialResult?.details);
-    if (calls) t.calls = calls;
+    if (calls) {
+      // pi doesn't say when a nested call started; the first update showing it running is close.
+      const seen = new Map((t.calls ?? []).map((c, i) => [i, c]));
+      calls.forEach((c, i) => {
+        if (c.status !== "running") return;
+        const prev = seen.get(i);
+        c.startedAt = (prev?.name === c.name ? prev.startedAt : undefined) ?? Date.now();
+      });
+      t.calls = calls;
+    }
     if (this.toolTimers.has(t.toolCallId)) return;
     this.toolTimers.set(
       t.toolCallId,

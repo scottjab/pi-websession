@@ -1,11 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { basename, isAbsolute, resolve, sep } from "node:path";
+import { basename, relative, resolve, sep } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import { APP_ID, BUILD, PROCESS_STARTED, bindHosts, debug, isLoopbackAddr, isTailscaleAddr, port, tailnetAuthEnabled, tailnetUsers, tailscaleOwner, tailscaleWhois, token } from "./config.ts";
-import type { ControlCommand, HubState, SessionEvent, SessionMeta, ToolState, WireMessage } from "./protocol.ts";
+import type { CodeCall, ControlCommand, HubState, SessionEvent, SessionMeta, ToolState, WireMessage } from "./protocol.ts";
 
 export const VERSION = "0.1.0";
 
@@ -17,7 +17,9 @@ const MAX_BODY = 48 * 1024 * 1024;
 const MAX_IMAGE_STORE = 96 * 1024 * 1024;
 const MAX_FILE_VIEW = 1024 * 1024;
 // Never serve these through the file viewer, even inside the project.
-const SECRET_FILE = /(^|\/)(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx|kdbx|age)|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
+const SECRET_FILE = /(^|\/)(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx|kdbx|age)|\.?credentials(\.json)?|auth\.json|token|g?shadow|secrets?(\.[a-z]+)?)$/i;
+/** Tools whose files the viewer may open outside the session's cwd. */
+const EDIT_TOOL = /^(edit|write|multiedit|notebookedit)$/i;
 const BROWSER_BACKLOG_LIMIT = 8 * 1024 * 1024;
 const WHOIS_TTL_MS = 60_000;
 
@@ -38,6 +40,8 @@ interface SessionRec {
   ownerId: string;
   removeTimer?: NodeJS.Timeout;
 }
+
+const expandHome = (p: string) => (p.startsWith("~/") ? resolve(process.env.HOME ?? "/", p.slice(2)) : p);
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -88,12 +92,12 @@ function sseHeaders(res: ServerResponse): void {
   res.write(": hi\n\n");
 }
 
-const LOGIN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pi web</title><style>body{font:16px system-ui;background:#111;color:#eee;display:grid;place-items:center;height:100vh;margin:0}
-form{display:flex;gap:8px;flex-direction:column;width:min(320px,90vw)}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
-button{background:#3b82f6;border:0}</style></head><body><form method="get" action="/"><b>pi web session</b>
-<input name="t" placeholder="access token" autocomplete="off" autocapitalize="off" autofocus><button>Open</button>
-<small style="color:#888">Run <code>/web</code> in pi to see the token.</small></form></body></html>`;
+const LOGIN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pi web</title><style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui;background:light-dark(#fbfbfc,#0f1115);color:light-dark(#191c22,#e7eaf0);display:grid;place-items:center;height:100vh;margin:0}
+form{display:flex;gap:10px;flex-direction:column;width:min(320px,88vw)}b{font-size:20px}input,button{font:inherit;padding:11px 13px;border-radius:10px;border:1px solid light-dark(#cdd2db,#3a414e);background:light-dark(#fff,#16191f);color:inherit}
+button{background:light-dark(#2f62e6,#7aa2ff);color:light-dark(#fff,#0b1430);border:0;font-weight:600;cursor:pointer}small{color:light-dark(#565e6c,#a3acba)}</style></head><body><form method="get" action="/"><b>pi web</b>
+<input name="t" placeholder="Access token" aria-label="Access token" autocomplete="off" autocapitalize="off" autofocus><button>Open</button>
+<small>Run <code>/web</code> in pi or Claude Code to see the token.</small></form></body></html>`;
 
 export class Hub {
   readonly startedAt = Date.now();
@@ -328,7 +332,52 @@ export class Hub {
     }
   }
 
-  /** Read a text file for the viewer. Only inside the session's cwd, never secrets. */
+  /** Files this session and its subagents edited or wrote, as the paths in the tool calls. */
+  private *editedPaths(sid: string, seen = new Set<string>()): Generator<{ cwd: string; path: string }> {
+    const rec = this.sessions.get(sid);
+    if (!rec || seen.has(sid)) return;
+    seen.add(sid);
+    const cwd = rec.meta.cwd ?? "/";
+    // An edit that failed or was denied doesn't open anything up.
+    const failed = new Set(rec.messages.filter((m) => m.role === "toolResult" && m.isError).map((m) => m.toolCallId));
+    const nested = function* (calls: CodeCall[] | undefined): Generator<{ cwd: string; path: string }> {
+      for (const c of calls ?? []) {
+        if (!EDIT_TOOL.test(c.name) || c.status === "error" || c.status === "cancelled") continue;
+        const p = /"(?:path|file_path)"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(c.args ?? "")?.[1];
+        try {
+          if (p) yield { cwd, path: JSON.parse(p) };
+        } catch {}
+      }
+    };
+    for (const m of rec.partial ? [...rec.messages, rec.partial] : rec.messages) {
+      if (m.role === "toolResult") yield* nested(m.calls);
+      if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+      for (const b of m.content) {
+        const p = b?.type === "toolCall" && EDIT_TOOL.test(b.name) && !failed.has(b.id) ? (b.arguments?.path ?? b.arguments?.file_path) : undefined;
+        if (typeof p === "string" && p) yield { cwd, path: p };
+      }
+    }
+    for (const t of rec.tools.values()) yield* nested(t.calls);
+    for (const child of this.sessions.values()) if (child.meta.parentId === sid) yield* this.editedPaths(child.meta.id, seen);
+  }
+
+  /** Whether the agent edited this file (a real path), so the viewer may show it outside the cwd. */
+  private async wasEdited(sid: string, full: string): Promise<boolean> {
+    const tried = new Set<string>();
+    for (const e of this.editedPaths(sid)) {
+      const p = resolve(e.cwd, expandHome(e.path));
+      // Same name first: saves a realpath per edit. A symlink can have another name, so compare those too.
+      if (tried.has(p)) continue;
+      tried.add(p);
+      if (p === full || (await realpath(p).catch(() => undefined)) === full) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Read a text file for the viewer. Only inside the session's cwd, or a file
+   * the agent itself edited or wrote. Never secrets.
+   */
   private async readProjectFile(sid: string, p: string): Promise<{ status: number; body: any }> {
     const rec = this.sessions.get(sid);
     if (!rec?.meta.cwd) return { status: 404, body: { error: "unknown session" } };
@@ -336,13 +385,13 @@ export class Hub {
     let full: string;
     try {
       root = await realpath(rec.meta.cwd);
-      const expanded = p.startsWith("~/") ? resolve(process.env.HOME ?? "/", p.slice(2)) : p;
-      full = await realpath(isAbsolute(expanded) ? expanded : resolve(rec.meta.cwd, expanded));
+      full = await realpath(resolve(rec.meta.cwd, expandHome(p)));
     } catch {
       return { status: 404, body: { error: "file not found" } };
     }
-    if (full !== root && !full.startsWith(root + sep)) return { status: 403, body: { error: "outside the session's working directory" } };
-    const rel = full.slice(root.length + 1);
+    const inside = full === root || full.startsWith(root.endsWith(sep) ? root : root + sep);
+    if (!inside && !(await this.wasEdited(sid, full))) return { status: 403, body: { error: "outside the session's working directory, and the agent hasn't edited it" } };
+    const rel = inside ? relative(root, full) : full;
     if (SECRET_FILE.test(rel) || rel.split(sep).some((part) => part === ".git" || part === ".ssh" || part === ".gnupg")) {
       return { status: 403, body: { error: "not shown (looks like a secret)" } };
     }
@@ -363,7 +412,7 @@ export class Hub {
   private snapshotState(): HubState {
     return {
       sessions: [...this.sessions.values()].map((r) => ({ meta: r.meta, messages: r.messages, partial: r.partial, tools: [...r.tools.values()] })),
-      hub: { pid: process.pid, startedAt: this.startedAt, version: VERSION, build: BUILD },
+      hub: { pid: process.pid, startedAt: this.startedAt, version: VERSION, build: BUILD, now: Date.now() },
     };
   }
 
@@ -455,7 +504,7 @@ export class Hub {
     if (path === "/api/ping") return json(res, 200, { app: APP_ID, version: VERSION, pid: process.pid, build: BUILD, processStarted: PROCESS_STARTED });
     if (path === "/manifest.webmanifest") {
       res.writeHead(200, { "content-type": "application/manifest+json" });
-      res.end(JSON.stringify({ name: "pi web", short_name: "pi", start_url: "/", display: "standalone", background_color: "#0d1117", theme_color: "#0d1117" }));
+      res.end(JSON.stringify({ name: "pi web", short_name: "pi", start_url: "/", display: "standalone", background_color: "#16191f", theme_color: "#16191f" }));
       return;
     }
 

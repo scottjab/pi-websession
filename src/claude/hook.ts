@@ -351,6 +351,9 @@ async function main(): Promise<number> {
     case "PreToolUse":
       if (takeAbort(sid, agentId)) {
         out({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: STOP_NOTE } });
+      } else if (typeof input.tool_use_id === "string") {
+        // The transcript only says when Claude wrote the call. It may have waited its turn after that.
+        pushEvent(sid, { t: "tool", id: input.tool_use_id, name: String(input.tool_name ?? ""), at: Date.now(), agentId });
       }
       return 0;
     case "PermissionRequest":

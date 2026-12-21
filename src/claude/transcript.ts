@@ -4,6 +4,8 @@
 // up as several lines sharing message.id. The converter keeps the newest one
 // open (shown as the live partial) and closes it when something else arrives.
 
+import { claudeTimers } from "../timers.ts";
+
 export interface TranscriptSink {
   /** A finished message (pi AgentMessage shape; the caller runs it through toWire). */
   message(m: any): void;
@@ -34,6 +36,8 @@ function toolArgs(name: string, input: any): any {
       return { ...input, path: input.file_path, edits: [{ oldText: input.old_string ?? "", newText: input.new_string ?? "" }] };
     case "MultiEdit":
       return { ...input, path: input.file_path, edits: (input.edits ?? []).map((e: any) => ({ oldText: e?.old_string ?? "", newText: e?.new_string ?? "" })) };
+    case "NotebookEdit":
+      return { ...input, path: input.notebook_path };
     case "Read":
     case "Write":
       return { ...input, path: input.file_path };
@@ -141,7 +145,7 @@ export class TranscriptReader {
       else if (b?.type === "thinking") msg.content.push({ type: "thinking", thinking: b.thinking ?? "", redacted: !b.thinking || undefined });
       else if (b?.type === "redacted_thinking") msg.content.push({ type: "thinking", thinking: "", redacted: true });
       else if (b?.type === "tool_use" || b?.type === "server_tool_use") {
-        msg.content.push({ type: "toolCall", id: b.id, name: toolName(b.name), arguments: toolArgs(b.name, b.input) });
+        msg.content.push({ type: "toolCall", id: b.id, name: toolName(b.name), arguments: toolArgs(b.name, b.input), timers: claudeTimers(b.name, b.input) ?? [], startedAt: ts });
         this.toolStarted.set(b.id, ts);
         this.toolNames.set(b.id, b.name);
       }
@@ -177,8 +181,10 @@ export class TranscriptReader {
       // Background agent finished, hook woke the session, etc. Not something the user typed.
       if (/^\s*<task-notification>/.test(m.content)) {
         const summary = /<summary>([\s\S]*?)<\/summary>/.exec(m.content)?.[1]?.trim();
+        // Says which tool call's background task this is about; with a status, that task is over.
+        const endsTool = /<status>/.test(m.content) ? /<tool-use-id>([\w-]+)<\/tool-use-id>/.exec(m.content)?.[1] : undefined;
         // A hook waking the session: the web prompt it carried is already shown.
-        if (summary && !/hook feedback$/i.test(summary)) this.sink.message({ role: "custom", customType: "notification", content: summary, display: true, timestamp: ts });
+        if (summary && !/hook feedback$/i.test(summary)) this.sink.message({ role: "custom", customType: "notification", content: summary, display: true, endsTool, timestamp: ts });
         return;
       }
       const t = userText(m.content);

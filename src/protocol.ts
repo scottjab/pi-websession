@@ -59,6 +59,22 @@ export interface AskState {
 /** A message as shown in the UI (pi AgentMessage, trimmed for transport). */
 export type WireMessage = Record<string, any> & { role: string; timestamp?: number };
 
+/** A timeout or timer in a tool call. Counts from when the call started. */
+export interface ToolTimer {
+  /**
+   * timeout: the call (or a command in it) is cut off. sleep: it waits this long.
+   * poll: a sleep inside a loop. expire/wake: something the call left behind ends, or wakes the session.
+   */
+  kind: "timeout" | "sleep" | "poll" | "expire" | "wake";
+  ms: number;
+  /** Where it comes from, e.g. "tool limit" or "sleep 30". */
+  label?: string;
+  /** Starts after something else in the command, so when it ends isn't known. */
+  pending?: boolean;
+  /** Keeps going after the tool returned. */
+  detached?: boolean;
+}
+
 /** One tool call a codemode script made (pi's `details.calls` on the codemode result). */
 export interface CodeCall {
   name: string;
@@ -68,6 +84,9 @@ export interface CodeCall {
   durationMs?: number;
   cost?: number;
   error?: string;
+  timers?: ToolTimer[];
+  /** When it was first seen running (pi doesn't say). */
+  startedAt?: number;
 }
 
 export interface ToolState {
@@ -114,5 +133,6 @@ export interface ControlCommand {
 /** Hub -> browser initial state. */
 export interface HubState {
   sessions: Array<{ meta: SessionMeta; messages: WireMessage[]; partial: WireMessage | null; tools: ToolState[] }>;
-  hub: { pid: number; startedAt: number; version: string; build: string };
+  /** `now` is the hub's clock, so countdowns are right on a device whose clock is off. */
+  hub: { pid: number; startedAt: number; version: string; build: string; now: number };
 }

@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BUILD, computeBuild, debug, readShares } from "../config.ts";
 import { processNode } from "../node.ts";
-import type { ControlCommand, SessionEvent, SessionMeta, WireMessage } from "../protocol.ts";
+import type { ControlCommand, SessionEvent, SessionMeta, ToolState, WireMessage } from "../protocol.ts";
 import { toWire } from "../serialize.ts";
 import { claudeShareKey, enqueue, pidAlive, readPid, readQuestion, sessionDir, type HookEvent } from "./state.ts";
 import { TranscriptReader } from "./transcript.ts";
@@ -102,6 +102,8 @@ class Thread {
   private messages: WireMessage[] = [];
   private partial: WireMessage | null = null;
   private partialTimer?: NodeJS.Timeout;
+  /** Tool calls that started and have no result yet. */
+  private tools = new Map<string, ToolState>();
   private reader: TranscriptReader;
   private tail: Tail;
   registered = false;
@@ -182,8 +184,22 @@ class Thread {
     });
     if (!w) return;
     this.messages.push(w);
+    const tool = w.role === "toolResult" ? this.tools.get(w.toolCallId) : undefined;
+    if (tool) {
+      this.tools.delete(tool.toolCallId);
+      this.emit({ type: "tool", sessionId: this.id, tool: { ...tool, status: w.isError ? "error" : "done", durationMs: w.durationMs } });
+    }
     if (this.messages.length > MAX_MESSAGES) this.messages.splice(0, this.messages.length - MAX_MESSAGES);
     this.emit({ type: "message", sessionId: this.id, message: w });
+  }
+
+  /** A tool call started running (PreToolUse). */
+  toolStart(id: string, name: string, at: number): void {
+    // A quick tool's result can get here before its start event.
+    if (this.messages.some((m) => m.role === "toolResult" && m.toolCallId === id)) return;
+    const tool: ToolState = { toolCallId: id, toolName: name, status: "running", startedAt: at };
+    this.tools.set(id, tool);
+    this.emit({ type: "tool", sessionId: this.id, tool });
   }
 
   /** A prompt the hooks delivered from the web. The transcript only has it as hook context. */
@@ -207,7 +223,7 @@ class Thread {
 
   snapshot(): SessionEvent {
     this.meta.controllable = controlOn();
-    return { type: "snapshot", sessionId: this.id, meta: { ...this.meta }, messages: this.messages, partial: this.partial, tools: [] };
+    return { type: "snapshot", sessionId: this.id, meta: { ...this.meta }, messages: this.messages, partial: this.partial, tools: [...this.tools.values()] };
   }
 
   /**
@@ -418,6 +434,9 @@ async function main(): Promise<void> {
         if (t && t.meta.status !== "ended" && t.meta.status !== ev.s) t.patch({ status: ev.s, ...(ev.s === "idle" && t.meta.ask ? { ask: null } : {}) });
         return;
       }
+      case "tool":
+        thread(ev.agentId)?.toolStart(ev.id, ev.name, ev.at);
+        return;
       case "delivered": {
         const t = thread(ev.agentId);
         t?.delivered(ev.text);

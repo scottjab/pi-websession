@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CodeCall, WireMessage } from "./protocol.ts";
+import { piTimers, previewTimers } from "./timers.ts";
 
 /** Receives image bytes pulled out of messages, so messages only carry a ref. */
 export type ImageSink = (ref: string, mimeType: string, data: string) => void;
@@ -23,7 +24,12 @@ function clip(s: string, max = MAX_TEXT): string {
 function clipArgs(args: unknown): unknown {
   try {
     const json = JSON.stringify(args);
-    if (json && json.length > MAX_ARGS) return { _truncated: clip(json, MAX_ARGS) };
+    if (json && json.length > MAX_ARGS) {
+      // Keep the path: the UI links it, and the hub checks it to let edited files be viewed.
+      const a = args as any;
+      const path = a?.path ?? a?.file_path;
+      return { _truncated: clip(json, MAX_ARGS), path: typeof path === "string" && path.length < 4096 ? path : undefined };
+    }
   } catch {
     return { _unserializable: true };
   }
@@ -38,7 +44,7 @@ function block(b: any, sink?: ImageSink): any {
     case "thinking":
       return { type: "thinking", thinking: clip(b.thinking ?? ""), redacted: b.redacted || undefined };
     case "toolCall":
-      return { type: "toolCall", id: b.id, name: b.name, arguments: clipArgs(b.arguments) };
+      return { type: "toolCall", id: b.id, name: b.name, arguments: clipArgs(b.arguments), timers: b.timers ?? piTimers(b.name, b.arguments), startedAt: b.startedAt };
     case "image": {
       const data = typeof b.data === "string" ? b.data : "";
       if (!sink || !data || data.length > MAX_IMAGE_B64) return { type: "image", mimeType: b.mimeType, omitted: true };
@@ -69,7 +75,7 @@ export function toWire(m: any, sink?: ImageSink): WireMessage | undefined {
     case "assistant":
       return {
         role: "assistant",
-        content: Array.isArray(m.content) ? m.content.map(block) : [],
+        content: Array.isArray(m.content) ? m.content.map((b: any) => block(b)) : [],
         model: m.model,
         provider: m.provider,
         stopReason: m.stopReason,
@@ -105,6 +111,7 @@ export function toWire(m: any, sink?: ImageSink): WireMessage | undefined {
         customType: m.customType,
         content: content(m.content, sink),
         display: m.display,
+        endsTool: m.endsTool,
         timestamp: ts,
       };
     case "branchSummary":
@@ -126,6 +133,7 @@ export function codeCalls(details: any): CodeCall[] | undefined {
     args: typeof c?.args === "string" && c.args ? clip(c.args, MAX_CODE_CALL_ARGS) : undefined,
     status: CALL_STATUS.has(c?.status) ? c.status : "running",
     durationMs: typeof c?.durationMs === "number" ? Math.round(c.durationMs) : undefined,
+    timers: c?.status === "running" ? previewTimers(String(c?.name), c?.args) : undefined,
     cost: typeof c?.cost === "number" && c.cost > 0 ? c.cost : undefined,
     error: typeof c?.error === "string" && c.error ? clip(c.error, 1_000) : undefined,
   }));

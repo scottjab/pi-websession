@@ -41,6 +41,7 @@ export type HookEvent =
   | { t: "delivered"; text: string; mode: "idle" | "steer"; agentId?: string }
   | { t: "compact"; on: boolean; reason?: "manual" | "auto" }
   | { t: "subagent"; agentId: string; agentType?: string; done: boolean; path?: string }
+  | { t: "tool"; id: string; name: string; at: number; agentId?: string }
   | { t: "aborted"; agentId?: string }
   | { t: "ask"; id: string; questions: AskQuestion[]; agentId?: string }
   | { t: "ask_done"; id: string; agentId?: string }
